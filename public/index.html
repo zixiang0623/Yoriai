@@ -39,7 +39,7 @@ textarea{min-height:110px;margin-bottom:10px}
 <body>
 <main>
 <h1><i data-lucide="sparkles"></i>寄合</h1>
-<form class="row" id="login"><input id="key" type="password" placeholder="あなたのキー(owner)" autocomplete="current-password" aria-label="キー"><button><i data-lucide="log-in"></i>開く</button></form>
+<form class="row" id="login"><input id="key" type="password" placeholder="管理キー" autocomplete="current-password" aria-label="キー"><button><i data-lucide="log-in"></i>開く</button></form>
 <div id="msg" role="status">キーを入れると、みんなの記憶が読めます。</div>
 <div id="app" hidden>
   <div class="row"><input id="q" type="search" placeholder="記憶を検索" aria-label="記憶を検索"></div>
@@ -51,6 +51,7 @@ textarea{min-height:110px;margin-bottom:10px}
     <textarea id="bulk" placeholder="1行が1件の記憶になります" aria-label="貼り付け欄"></textarea>
     <button id="add"><i data-lucide="plus"></i>記憶を追加</button>
   </details>
+  <details id="conn"><summary>接続中のAI</summary><p>MCPのURL: <b id="url"></b></p><div id="grants"></div></details>
   <div id="list"></div>
   <button id="more" hidden><i data-lucide="chevron-down"></i>さらに読む</button>
 </div>
@@ -107,6 +108,18 @@ async function load(append) {
       }
     }
     $("msg").textContent = items.length ? "" : "まだ記憶がありません。AIをつなぐか、貼り付けて追加してください。";
+    $("url").textContent = location.origin + "/mcp";
+    const grants = await api("grants");
+    $("grants").replaceChildren();
+    for (const g of grants) {
+      const row = el("div", "", $("grants")); row.className = "row";
+      const b = el("button", `${g.ai} の接続を解除`, row);
+      b.onclick = async () => {
+        b.disabled = true;
+        try { await api("grants/" + g.id, { method: "DELETE" }); load(); }
+        catch (e) { $("msg").textContent = e.message; b.disabled = false; }
+      };
+    }
     icons();
   } catch (e) { if (n === seq) $("msg").textContent = "読み込めませんでした: " + e.message; }
 }

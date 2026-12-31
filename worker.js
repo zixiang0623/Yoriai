@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { OAuthProvider, AuthorizationError } from "@cloudflare/workers-oauth-provider";
 
 export class Store extends DurableObject {
   constructor(ctx, env) {
@@ -27,9 +28,6 @@ export class Store extends DurableObject {
   }
 }
 
-// KEYS = "owner:xxxx,claude:yyyy,chatgpt:zzzz"
-const whoIs = (env, key) => key && String(env.KEYS || "").split(",")
-  .map(p => p.trim().split(":")).find(([, k]) => k === key)?.[0];
 
 const str = { type: "string" };
 const tool = (name, description, properties = {}, required = []) =>
@@ -76,29 +74,101 @@ async function mcp(req, store, me) {
   }
 }
 
-export default {
-  async fetch(req, env) {
-    const url = new URL(req.url);
-    const [, root, seg, id] = url.pathname.split("/");
-    const bearer = req.headers.get("Authorization")?.replace(/^Bearer\s+/i, "");
-    const me = whoIs(env, bearer || (root === "mcp" ? seg : ""));
-    if (root !== "mcp" && root !== "api") return new Response("Not found", { status: 404 });
-    if (!me) return Response.json({ error: "キーが違います" }, { status: 401 });
-    const store = env.STORE.get(env.STORE.idFromName("main"));
-    if (root === "mcp") return mcp(req, store, me);
-    try {
-      if (req.method === "GET" && seg === "memories")
-        return Response.json({ me, ais: await store.ais(), items: await store.search(Object.fromEntries(url.searchParams)) });
-      if (req.method === "POST" && seg === "memories") {
-        const b = await req.json();
-        const ai = me === "owner" && b.ai ? String(b.ai).trim().toLowerCase().slice(0, 40) : me;
-        return Response.json(await save(store, ai, b.text, b.tags));
-      }
-      if (req.method === "DELETE" && seg === "memories")
-        return Response.json({ deleted: await store.remove(Number(id), me) });
-      return Response.json({ error: "Not found" }, { status: 404 });
-    } catch (e) {
-      return Response.json({ error: e.message }, { status: 400 });
+// OWNER_KEY(32文字以上の乱数)を知っている本人だけが、画面を開き、AIの接続を許可できる
+async function isOwner(env, key) {
+  const want = String(env.OWNER_KEY || "");
+  if (want.length < 32 || !key) return false;
+  const hash = v => crypto.subtle.digest("SHA-256", new TextEncoder().encode(v));
+  return crypto.subtle.timingSafeEqual(await hash(key), await hash(want));
+}
+const storeOf = env => env.STORE.get(env.STORE.idFromName("main"));
+const esc = v => String(v).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const page = (body, headers = new Headers(), status = 200) => {
+  headers.set("Content-Type", "text/html; charset=utf-8");
+  return new Response(`<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>寄合 接続の許可</title><body style="font:16px/1.7 sans-serif;max-width:420px;margin:auto;padding:24px;background:#dff3ff;color:#1d1b4b">${body}</body></html>`, { status, headers });
+};
+
+async function authorize(req, env) {
+  const oauth = env.OAUTH_PROVIDER;
+  try {
+    if (req.method === "GET") {
+      const request = await oauth.parseAuthRequest(req);
+      const d = await oauth.describeConsent(request);
+      const consent = await oauth.beginConsent(request);
+      const box = 'style="display:block;box-sizing:border-box;width:100%;font:inherit;padding:10px;margin:4px 0 14px;border:3px solid #1d1b4b;border-radius:14px"';
+      return page(`<h1>寄合への接続</h1><p>アプリ「<b>${esc(d.clientName)}</b>」(名前は自己申告)に、記憶の読み書きを許可しますか。<br>接続先: <b>${esc(d.redirectHost)}</b></p>
+${d.redirectIsLoopback ? "<p><b>このパソコン上のアプリに権限を渡します。</b>自分で接続を始めた場合だけ続けてください。</p>" : ""}
+<form method="post"><input type="hidden" name="handle" value="${esc(consent.handle)}">
+<label>このAIの名前<input name="ai" maxlength="40" placeholder="claude" ${box}></label>
+<label>管理キー<input name="key" type="password" autocomplete="current-password" ${box}></label>
+<button name="decision" value="approve" ${box}>許可する</button><button name="decision" value="deny" ${box}>拒否</button></form>`, consent.headers);
     }
-  },
+    if (req.method !== "POST") return new Response(null, { status: 405 });
+    const form = await req.formData();
+    const handle = String(form.get("handle"));
+    if (form.get("decision") !== "approve") {
+      const denied = await oauth.denyConsent(req, handle);
+      return new Response(null, { status: 302, headers: denied.headers });
+    }
+    const ai = String(form.get("ai") || "").trim().toLowerCase().slice(0, 40);
+    if (!ai || ai === "owner" || !(await isOwner(env, String(form.get("key")))))
+      return page("<p>AIの名前か管理キーが正しくありません。ブラウザの「戻る」でやり直してください。</p>", new Headers(), 401);
+    const approved = await oauth.approveConsent(req, handle);
+    const { redirectTo } = await oauth.completeAuthorization({
+      request: approved.request, userId: "owner", metadata: { ai },
+      scope: approved.request.scope, props: { ai }, revokeExistingGrants: false,
+    });
+    approved.headers.set("Location", redirectTo);
+    return new Response(null, { status: 302, headers: approved.headers });
+  } catch (e) {
+    if (!(e instanceof AuthorizationError)) throw e;
+    if (e.redirectTo) return Response.redirect(e.redirectTo, 302);
+    return page(`<p>${esc(e.description)} 接続を最初からやり直してください。</p>`, new Headers(), 400);
+  }
+}
+
+async function site(req, env) {
+  const url = new URL(req.url);
+  if (url.pathname === "/authorize") return authorize(req, env);
+  const [, root, seg, id] = url.pathname.split("/");
+  if (root !== "api") return new Response("Not found", { status: 404 });
+  if (!(await isOwner(env, req.headers.get("Authorization")?.replace(/^Bearer\s+/i, ""))))
+    return Response.json({ error: "キーが違います" }, { status: 401 });
+  const store = storeOf(env);
+  try {
+    if (seg === "grants") {
+      if (req.method === "DELETE") {
+        await env.OAUTH_PROVIDER.revokeGrant(id, "owner");
+        return Response.json({ revoked: true });
+      }
+      const { items } = await env.OAUTH_PROVIDER.listUserGrants("owner");
+      return Response.json(items.map(g => ({ id: g.id, ai: g.metadata?.ai, at: g.createdAt })));
+    }
+    if (seg === "memories" && req.method === "GET")
+      return Response.json({ me: "owner", ais: await store.ais(), items: await store.search(Object.fromEntries(url.searchParams)) });
+    if (seg === "memories" && req.method === "POST") {
+      const b = await req.json();
+      return Response.json(await save(store, String(b.ai || "owner").trim().toLowerCase().slice(0, 40), b.text, b.tags));
+    }
+    if (seg === "memories" && req.method === "DELETE")
+      return Response.json({ deleted: await store.remove(Number(id), "owner") });
+    return Response.json({ error: "Not found" }, { status: 404 });
+  } catch (e) {
+    return Response.json({ error: e.message }, { status: 400 });
+  }
+}
+
+const provider = origin => new OAuthProvider({
+  resourceMetadata: { resource: origin + "/mcp", authorization_servers: [origin] },
+  apiRoute: "/mcp",
+  apiHandler: { fetch: (req, env, ctx) => mcp(req, storeOf(env), ctx.props.ai) },
+  defaultHandler: { fetch: site },
+  authorizeEndpoint: "/authorize",
+  tokenEndpoint: "/token",
+  clientRegistrationEndpoint: "/register",
+  scopesSupported: ["memory", "offline_access"],
+});
+
+export default {
+  fetch: (req, env, ctx) => provider(new URL(req.url).origin).fetch(req, env, ctx),
 };

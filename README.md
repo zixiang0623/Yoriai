@@ -2,18 +2,16 @@
 
 ## 公開手順(Cloudflare・GitHub連携)
 1. CloudflareのWorkers & Pagesで、このリポジトリを読み込んで作成(デプロイコマンドは `npx wrangler deploy`)
-2. Workerの 設定 → 変数とシークレット で、シークレット `KEYS` を次の形式で追加
-   `owner:長い乱数,claude:長い乱数,chatgpt:長い乱数`
-   (乱数は `openssl rand -hex 24` で作れます)
-3. 公開URLを開き、ownerのキーでログイン
+2. Workerの 設定 → 変数とシークレット で、シークレット `OWNER_KEY` を追加(32文字以上。`openssl rand -hex 32` など)
+3. 公開URLを開き、OWNER_KEYでログイン
 
 以後は main にPushすると自動で反映されます。
-手元から出す場合は `npx wrangler deploy` と `npx wrangler secret put KEYS`。
+手元から出す場合は `npm install` のあと `npx wrangler deploy` と `npx wrangler secret put OWNER_KEY`。
 
-## AIをつなぐ(MCP)
-- ヘッダーを設定できるクライアント: URL `https://<公開URL>/mcp` + `Authorization: Bearer <そのAIのキー>`
-- URLしか入れられないクライアント: `https://<公開URL>/mcp/<そのAIのキー>`
-  (URLは履歴やログに残りやすいので、漏れたらKEYSを差し替えてください)
+## AIをつなぐ(MCP + OAuth)
+1. AI側のコネクタ設定に `https://<公開URL>/mcp` を登録(キーはURLに入れません)
+2. 開いた許可画面で、AIの名前とOWNER_KEYを入力して「許可する」
+3. 解除は、画面の「接続中のAI」から
 
 使えるツール: remember(書く)/ recall(読む。others_onlyで他のAIの分だけ)/ list_ais / forget(自分の分だけ削除)
 

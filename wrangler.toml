@@ -7,6 +7,9 @@ assets = { directory = "./public" }
 name = "STORE"
 class_name = "Store"
 
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Store"]
